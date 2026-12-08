@@ -1,0 +1,14 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+screen.png
+*.workspace
+*.pdsbak
+_backup/
+examples/*/firmware/*/build/
+.DS_Store
+Thumbs.db
