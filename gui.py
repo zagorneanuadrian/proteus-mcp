@@ -1,4 +1,4 @@
-"""Live Proteus 8.6 desktop window control, simulation control, and screenshot capture."""
+"""Live Proteus 8.x desktop window control, PID-isolated simulation control, and clean screenshot capture."""
 from __future__ import annotations
 
 import ctypes
@@ -16,12 +16,15 @@ from PIL import Image, ImageDraw, ImageFont
 import pyautogui
 import pygetwindow as gw
 import pyperclip
+import win32con
 import win32gui
+import win32process
 import win32ui
 
 from env import PACKAGE_ROOT, find_proteus_home
 
-pyautogui.FAILSAFE = False
+# Safety: moving mouse to top-left corner aborts PyAutoGUI actions.
+pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0.05
 
 user32 = ctypes.windll.user32
@@ -29,34 +32,40 @@ kernel32 = ctypes.windll.kernel32
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 DEFAULT_SCREENSHOT = PACKAGE_ROOT / "screen.png"
 
+# Tracks the PID of the Proteus instance launched by this MCP session so commands
+# target the right window without interfering with other open projects or apps.
+_SESSION_PID: int | None = None
 
-def _get_process_name(hwnd: int) -> str:
+
+def _get_process_info(hwnd: int) -> tuple[int, str]:
     pid = wintypes.DWORD()
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     if not pid.value:
-        return ""
+        return 0, ""
     handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
     if not handle:
-        return ""
+        return int(pid.value), ""
     try:
         buf = ctypes.create_unicode_buffer(512)
         size = wintypes.DWORD(len(buf))
         if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-            return os.path.basename(buf.value).lower()
+            return int(pid.value), os.path.basename(buf.value).lower()
     finally:
         kernel32.CloseHandle(handle)
-    return ""
+    return int(pid.value), ""
 
 
-def list_proteus_windows() -> list[dict[str, Any]]:
-    """List all visible top-level windows belonging to Proteus (main window, Oscilloscope, Virtual Terminal, dialogs)."""
+def list_proteus_windows(only_session: bool = False) -> list[dict[str, Any]]:
+    """List visible top-level windows belonging to Proteus (main window, Oscilloscope, Virtual Terminal, dialogs)."""
     out: list[dict[str, Any]] = []
 
     def cb(hwnd, _):
         if not win32gui.IsWindowVisible(hwnd):
             return
-        proc = _get_process_name(hwnd)
+        pid, proc = _get_process_info(hwnd)
         if proc not in {"pds.exe", "isis.exe"}:
+            return
+        if only_session and _SESSION_PID and pid != _SESSION_PID:
             return
         title = win32gui.GetWindowText(hwnd).strip()
         if not title:
@@ -67,6 +76,7 @@ def list_proteus_windows() -> list[dict[str, Any]]:
             return
         out.append({
             "hwnd": hwnd,
+            "pid": pid,
             "title": title,
             "class": cls,
             "left": l,
@@ -80,76 +90,58 @@ def list_proteus_windows() -> list[dict[str, Any]]:
     return out
 
 
-def _find_proteus_window(window_filter: str = "") -> gw.Win32Window:
-    wf = window_filter.strip().lower()
-    candidates: list[tuple[int, gw.Win32Window]] = []
-    for win in gw.getAllWindows():
-        title = (win.title or "").strip()
-        if not title:
-            continue
-        hwnd = getattr(win, "_hWnd", 0)
-        proc = _get_process_name(hwnd) if hwnd else ""
-        is_pds = proc in {"pds.exe", "isis.exe"}
-        tl = title.lower()
-        if wf:
-            if wf in tl and (is_pds or "proteus" in tl):
-                area = max(0, win.width) * max(0, win.height)
-                candidates.append(((10_000_000 if is_pds else 0) + area, win))
-            continue
-        is_proteus_title = (
-            ("proteus 8" in tl or "isis" in tl)
-            and "antigravity" not in tl
-            and "visual studio" not in tl
-            and "powershell" not in tl
-        )
-        if is_pds or is_proteus_title:
-            area = max(0, win.width) * max(0, win.height)
-            candidates.append(((10_000_000 if is_pds else 0) + area, win))
-    if not candidates:
-        raise RuntimeError(
-            "Proteus window not found." + (f" (filter={window_filter!r})" if wf else " Make sure PDS.EXE is running.")
-        )
-    candidates.sort(key=lambda item: item[0], reverse=True)
-    return candidates[0][1]
+def _select_window_info(window_filter: str = "", prefer_schematic: bool = False) -> dict[str, Any]:
+    """Select the best matching Proteus window, preferring the current session PID if active."""
+    wins = list_proteus_windows(only_session=False)
+    if not wins:
+        raise RuntimeError("No running Proteus 8 window found. Launch Proteus first with proteus_launch.")
+
+    session_wins = [w for w in wins if _SESSION_PID and w["pid"] == _SESSION_PID]
+    pool = session_wins if session_wins else wins
+
+    wf = window_filter.strip().casefold()
+    if wf:
+        matched = [w for w in pool if wf in w["title"].casefold()]
+        if not matched and pool is session_wins:
+            matched = [w for w in wins if wf in w["title"].casefold()]
+        if not matched:
+            raise RuntimeError(f"No Proteus window matching filter {window_filter!r}. Open: {[w['title'] for w in wins]}")
+        return matched[0]
+
+    if prefer_schematic:
+        sch_wins = [w for w in pool if " - schematic capture" in w["title"].casefold()]
+        if sch_wins:
+            return sch_wins[0]
+    return pool[0]
 
 
-def _bring_to_front(win: gw.Win32Window, maximize: bool = False) -> None:
-    hwnd = getattr(win, "_hWnd", 0)
-    if win.isMinimized:
-        win.restore()
+def _bring_hwnd_to_front(hwnd: int, maximize: bool = False) -> None:
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, win32con.SW_RESTORE)
         time.sleep(0.15)
-    if maximize and not win.isMaximized:
-        win.maximize()
+    if maximize and not user32.IsZoomed(hwnd):
+        user32.ShowWindow(hwnd, win32con.SW_MAXIMIZE)
         time.sleep(0.18)
 
     fg_hwnd = user32.GetForegroundWindow()
-    if fg_hwnd and _get_process_name(fg_hwnd) in {"pds.exe", "isis.exe"} and not maximize:
+    if fg_hwnd == hwnd:
         return
 
-    target_hwnd = user32.GetLastActivePopup(hwnd) if hwnd else 0
-    if not target_hwnd:
-        target_hwnd = hwnd
-    if target_hwnd:
-        if user32.IsIconic(target_hwnd):
-            user32.ShowWindow(target_hwnd, 9)
-        cur_tid = kernel32.GetCurrentThreadId()
-        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
-        if fg_tid and fg_tid != cur_tid:
-            user32.AttachThreadInput(cur_tid, fg_tid, True)
-            user32.SetForegroundWindow(target_hwnd)
-            user32.AttachThreadInput(cur_tid, fg_tid, False)
-        else:
-            user32.SetForegroundWindow(target_hwnd)
+    target_hwnd = user32.GetLastActivePopup(hwnd) or hwnd
+    cur_tid = kernel32.GetCurrentThreadId()
+    fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+    if fg_tid and fg_tid != cur_tid:
+        user32.AttachThreadInput(cur_tid, fg_tid, True)
+        user32.SetForegroundWindow(target_hwnd)
+        user32.AttachThreadInput(cur_tid, fg_tid, False)
     else:
-        try:
-            win.activate()
-        except Exception:
-            pass
-    time.sleep(0.15)
+        user32.SetForegroundWindow(target_hwnd)
+    time.sleep(0.12)
 
 
 def launch_proteus(project_path: str = "", wait_ready: bool = True, timeout_sec: float = 15.0) -> dict[str, Any]:
-    """Launch Proteus 8 (PDS.EXE), optionally opening a .pdsprj file and waiting for Schematic Capture."""
+    """Launch Proteus 8 (PDS.EXE) in the desktop session, tracking its PID for isolated session control."""
+    global _SESSION_PID
     home = find_proteus_home()
     pds_exe = home / "BIN" / "PDS.EXE"
     if not pds_exe.exists():
@@ -169,6 +161,7 @@ def launch_proteus(project_path: str = "", wait_ready: bool = True, timeout_sec:
         cwd=str(pds_exe.parent),
         creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
     )
+    _SESSION_PID = proc.pid
 
     ready = False
     windows: list[dict[str, Any]] = []
@@ -176,18 +169,17 @@ def launch_proteus(project_path: str = "", wait_ready: bool = True, timeout_sec:
         deadline = time.time() + timeout_sec
         while time.time() < deadline:
             time.sleep(0.4)
-            windows = list_proteus_windows()
+            windows = list_proteus_windows(only_session=True) or list_proteus_windows(only_session=False)
             if expected_stem:
                 if any(expected_stem in w["title"].lower() and "schematic capture" in w["title"].lower() for w in windows):
                     ready = True
                     time.sleep(0.8)
                     break
-            else:
-                if any("proteus 8" in w["title"].lower() for w in windows):
-                    ready = True
-                    time.sleep(0.8)
-                    break
-        windows = list_proteus_windows()
+            elif any("proteus 8" in w["title"].lower() for w in windows):
+                ready = True
+                time.sleep(0.8)
+                break
+        windows = list_proteus_windows(only_session=True) or list_proteus_windows(only_session=False)
 
     dialogs = [w for w in windows if w["class"] == "#32770"]
     return {
@@ -199,43 +191,89 @@ def launch_proteus(project_path: str = "", wait_ready: bool = True, timeout_sec:
     }
 
 
-def close_proteus(save: bool = False) -> dict[str, Any]:
-    """Close running Proteus 8 windows cleanly (optionally saving with Ctrl+S first)."""
-    wins = list_proteus_windows()
+def close_proteus(save: bool = False, force: bool = False) -> dict[str, Any]:
+    """Close only the session's Proteus window cleanly (never kills unrelated Proteus instances unless force=True)."""
+    global _SESSION_PID
+    wins = list_proteus_windows(only_session=bool(_SESSION_PID))
+    if not wins:
+        wins = list_proteus_windows(only_session=False)
     if not wins:
         return {"closed": False, "reason": "No running Proteus windows found."}
+
+    target = wins[0]
     if save:
-        try:
-            win = _find_proteus_window()
-            _bring_to_front(win)
-            pyautogui.hotkey("ctrl", "s")
-            time.sleep(0.8)
-        except Exception:
-            pass
-    # Send WM_CLOSE to main window first, then fallback to taskkill if still alive
-    for w in wins:
-        try:
-            win32gui.PostMessage(w["hwnd"], 0x0010, 0, 0)  # WM_CLOSE
-        except Exception:
-            pass
+        _bring_hwnd_to_front(target["hwnd"])
+        pyautogui.hotkey("ctrl", "s")
+        time.sleep(0.8)
+
+    win32gui.PostMessage(target["hwnd"], win32con.WM_CLOSE, 0, 0)
     time.sleep(0.8)
-    remaining = list_proteus_windows()
-    if remaining:
-        subprocess.run(["taskkill", "/F", "/IM", "PDS.EXE"], capture_output=True)
-    return {"closed": True, "saved": save, "forced": bool(remaining)}
+
+    still_open = any(w["hwnd"] == target["hwnd"] for w in list_proteus_windows())
+    forced = False
+    if still_open and force:
+        subprocess.run(["taskkill", "/F", "/PID", str(target["pid"])], capture_output=True)
+        forced = True
+        still_open = False
+
+    if not still_open and target["pid"] == _SESSION_PID:
+        _SESSION_PID = None
+
+    return {
+        "closed": not still_open,
+        "pid": target["pid"],
+        "title": target["title"],
+        "saved": save,
+        "forced": forced,
+    }
 
 
 def focus_proteus(maximize: bool = True, window_filter: str = "") -> dict[str, Any]:
-    win = _find_proteus_window(window_filter)
-    _bring_to_front(win, maximize=maximize)
-    win = _find_proteus_window(window_filter)
+    """Bring the target Proteus window to the foreground and return its geometry."""
+    info = _select_window_info(window_filter)
+    _bring_hwnd_to_front(info["hwnd"], maximize=maximize)
+    l, t, r, b = win32gui.GetWindowRect(info["hwnd"])
     return {
-        "title": win.title,
-        "left": int(win.left),
-        "top": int(win.top),
-        "width": int(win.width),
-        "height": int(win.height),
+        "hwnd": info["hwnd"],
+        "pid": info["pid"],
+        "title": info["title"],
+        "left": l,
+        "top": t,
+        "width": r - l,
+        "height": b - t,
     }
+
+
+def _capture_printwindow(hwnd: int, width: int, height: int) -> Image.Image:
+    hwnd_dc = win32gui.GetWindowDC(hwnd)
+    mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
+    save_dc = mfc_dc.CreateCompatibleDC()
+    save_bmp = win32ui.CreateBitmap()
+    save_bmp.CreateCompatibleBitmap(mfc_dc, width, height)
+    save_dc.SelectObject(save_bmp)
+    try:
+        res = user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 2)
+        if not res:
+            res = user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 0)
+        if not res:
+            raise RuntimeError("PrintWindow returned 0")
+        bmpinfo = save_bmp.GetInfo()
+        bmpstr = save_bmp.GetBitmapBits(True)
+        img = Image.frombuffer(
+            "RGB",
+            (bmpinfo["bmWidth"], bmpinfo["bmHeight"]),
+            bmpstr,
+            "raw",
+            "BGRX",
+            0,
+            1,
+        )
+        return img.convert("RGBA")
+    finally:
+        win32gui.DeleteObject(save_bmp.GetHandle())
+        save_dc.DeleteDC()
+        mfc_dc.DeleteDC()
+        win32gui.ReleaseDC(hwnd, hwnd_dc)
 
 
 def _capture_mss(left: int, top: int, width: int, height: int) -> Image.Image:
@@ -260,34 +298,23 @@ def _capture_mss(left: int, top: int, width: int, height: int) -> Image.Image:
     return canvas
 
 
-def _capture_printwindow(hwnd: int, width: int, height: int) -> Image.Image:
-    hwnd_dc = win32gui.GetWindowDC(hwnd)
-    mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
-    save_dc = mfc_dc.CreateCompatibleDC()
-    save_bmp = win32ui.CreateBitmap()
-    save_bmp.CreateCompatibleBitmap(mfc_dc, width, height)
-    save_dc.SelectObject(save_bmp)
-    try:
-        res = user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 2)
-        if not res:
-            user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 0)
-        bmpinfo = save_bmp.GetInfo()
-        bmpstr = save_bmp.GetBitmapBits(True)
-        img = Image.frombuffer(
-            "RGB",
-            (bmpinfo["bmWidth"], bmpinfo["bmHeight"]),
-            bmpstr,
-            "raw",
-            "BGRX",
-            0,
-            1,
-        )
-        return img.convert("RGBA")
-    finally:
-        win32gui.DeleteObject(save_bmp.GetHandle())
-        save_dc.DeleteDC()
-        mfc_dc.DeleteDC()
-        win32gui.ReleaseDC(hwnd, hwnd_dc)
+def _apply_grid(canvas: Image.Image, grid_step: int) -> Image.Image:
+    width, height = canvas.size
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font = ImageFont.load_default()
+    for x in range(0, width, grid_step):
+        draw.line([(x, 0), (x, height)], fill=(255, 0, 128, 85), width=1)
+        label = str(x)
+        draw.rectangle([x + 2, 2, x + 2 + len(label) * 6 + 4, 14], fill=(0, 0, 0, 165))
+        draw.text((x + 4, 3), label, fill=(255, 255, 0, 235), font=font)
+    for y in range(0, height, grid_step):
+        draw.line([(0, y), (width, y)], fill=(255, 0, 128, 85), width=1)
+        if y > 0:
+            label = str(y)
+            draw.rectangle([2, y + 2, 2 + len(label) * 6 + 4, y + 14], fill=(0, 0, 0, 165))
+            draw.text((4, y + 3), label, fill=(255, 255, 0, 235), font=font)
+    return Image.alpha_composite(canvas, overlay)
 
 
 def screenshot_proteus(
@@ -296,37 +323,27 @@ def screenshot_proteus(
     grid_step: int = 50,
     window_filter: str = "",
 ) -> dict[str, Any]:
-    """Capture a live Proteus window (or simulation popup like Oscilloscope/Virtual Terminal)."""
-    win = _find_proteus_window(window_filter)
-    _bring_to_front(win, maximize=(not window_filter.strip()))
-    win = _find_proteus_window(window_filter)
-    left, top, width, height = int(win.left), int(win.top), int(win.width), int(win.height)
+    """Capture an isolated screenshot of the Proteus window (or simulation popup) using PrintWindow,
+    with optional coordinate grid overlay and mss fallback."""
+    info = _select_window_info(window_filter)
+    hwnd = info["hwnd"]
+    l, t, r, b = win32gui.GetWindowRect(hwnd)
+    width, height = r - l, b - t
     if width <= 0 or height <= 0:
         raise RuntimeError(f"Invalid window size: {width}x{height}")
 
-    method = "mss"
+    method = "PrintWindow"
     try:
-        canvas = _capture_mss(left, top, width, height)
+        canvas = _capture_printwindow(hwnd, width, height)
     except Exception:
-        method = "printwindow"
-        canvas = _capture_printwindow(getattr(win, "_hWnd", 0), width, height)
+        method = "mss"
+        _bring_hwnd_to_front(hwnd, maximize=(not window_filter.strip()))
+        l, t, r, b = win32gui.GetWindowRect(hwnd)
+        width, height = r - l, b - t
+        canvas = _capture_mss(l, t, width, height)
 
     if with_grid and grid_step >= 10:
-        overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay)
-        font = ImageFont.load_default()
-        for x in range(0, width, grid_step):
-            draw.line([(x, 0), (x, height)], fill=(255, 0, 128, 85), width=1)
-            label = str(x)
-            draw.rectangle([x + 2, 2, x + 2 + len(label) * 6 + 4, 14], fill=(0, 0, 0, 165))
-            draw.text((x + 4, 3), label, fill=(255, 255, 0, 235), font=font)
-        for y in range(0, height, grid_step):
-            draw.line([(0, y), (width, y)], fill=(255, 0, 128, 85), width=1)
-            if y > 0:
-                label = str(y)
-                draw.rectangle([2, y + 2, 2 + len(label) * 6 + 4, y + 14], fill=(0, 0, 0, 165))
-                draw.text((4, y + 3), label, fill=(255, 255, 0, 235), font=font)
-        canvas = Image.alpha_composite(canvas, overlay)
+        canvas = _apply_grid(canvas, grid_step)
 
     dst = Path(out_path).resolve() if out_path.strip() else DEFAULT_SCREENSHOT
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -334,7 +351,8 @@ def screenshot_proteus(
     return {
         "path": str(dst),
         "method": method,
-        "title": win.title,
+        "title": info["title"],
+        "pid": info["pid"],
         "width": width,
         "height": height,
         "with_grid": with_grid,
@@ -342,59 +360,96 @@ def screenshot_proteus(
 
 
 def sim_control(action: str) -> dict[str, Any]:
-    """Control Proteus VSM simulation: 'play' (F12), 'pause' (Pause), 'stop' (Shift+F12), 'step' (F10)."""
-    import win32con
-
+    """Control Proteus VSM simulation cleanly without interfering with other apps:
+    'play' (F12), 'pause' (Pause), 'step' (F10), or 'stop' (Shift+F12)."""
     act = action.strip().lower()
-    vk_map = {
-        "play": (win32con.VK_F12, False),
-        "run": (win32con.VK_F12, False),
-        "start": (win32con.VK_F12, False),
-        "pause": (win32con.VK_PAUSE, False),
-        "stop": (win32con.VK_F12, True),
-        "step": (win32con.VK_F10, False),
+    info = _select_window_info(prefer_schematic=True)
+    hwnd = info["hwnd"]
+
+    direct_vk = {
+        "play": win32con.VK_F12,
+        "start": win32con.VK_F12,
+        "run": win32con.VK_F12,
+        "pause": win32con.VK_PAUSE,
+        "step": win32con.VK_F10,
     }
-    if act not in vk_map:
-        raise ValueError(f"Unknown action {action!r}. Choose one of: play, pause, stop, step.")
-    win = _find_proteus_window()
-    _bring_to_front(win)
-    vk, need_shift = vk_map[act]
-    # Use Win32 keybd_event directly (immune to mouse-corner PyAutoGUI FailSafe!)
-    KEYEVENTF_KEYUP = 0x0002
-    if need_shift:
+    if act in direct_vk:
+        vk = direct_vk[act]
+        win32gui.PostMessage(hwnd, win32con.WM_KEYDOWN, vk, 1)
+        win32gui.PostMessage(hwnd, win32con.WM_KEYUP, vk, 0xC0000001)
+        time.sleep(0.65)
+        return {
+            "action": act,
+            "pid": info["pid"],
+            "title": info["title"],
+            "method": "PostMessage",
+            "windows": list_proteus_windows(only_session=bool(_SESSION_PID)),
+        }
+
+    if act == "stop":
+        _bring_hwnd_to_front(hwnd)
+        KEYEVENTF_KEYUP = 0x0002
         user32.keybd_event(win32con.VK_SHIFT, 0, 0, 0)
         time.sleep(0.03)
-    user32.keybd_event(vk, 0, 0, 0)
-    time.sleep(0.04)
-    user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
-    if need_shift:
+        user32.keybd_event(win32con.VK_F12, 0, 0, 0)
+        time.sleep(0.04)
+        user32.keybd_event(win32con.VK_F12, 0, KEYEVENTF_KEYUP, 0)
         time.sleep(0.03)
         user32.keybd_event(win32con.VK_SHIFT, 0, KEYEVENTF_KEYUP, 0)
-    time.sleep(0.6)
-    return {
-        "action": act,
-        "windows": list_proteus_windows(),
-    }
+        time.sleep(0.65)
+        return {
+            "action": act,
+            "pid": info["pid"],
+            "title": info["title"],
+            "method": "FocusedShiftF12",
+            "windows": list_proteus_windows(only_session=bool(_SESSION_PID)),
+        }
+
+    raise ValueError(f"Unknown action {action!r}. Choose one of: play, pause, stop, step.")
 
 
 def gui_click(x: int, y: int, button: str = "left", clicks: int = 1, window_filter: str = "") -> dict[str, Any]:
     btn = button.lower().strip()
     if btn not in {"left", "right", "middle"}:
         raise ValueError("button must be 'left', 'right', or 'middle'")
-    win = _find_proteus_window(window_filter)
-    _bring_to_front(win)
-    left, top, width, height = int(win.left), int(win.top), int(win.width), int(win.height)
+    info = _select_window_info(window_filter)
+    _bring_hwnd_to_front(info["hwnd"])
+    l, t, r, b = win32gui.GetWindowRect(info["hwnd"])
+    width, height = r - l, b - t
     if not (0 <= x < width and 0 <= y < height):
         raise ValueError(f"Coordinates ({x}, {y}) outside window ({width}x{height}).")
-    sx, sy = left + x, top + y
+    sx, sy = l + x, t + y
     pyautogui.moveTo(sx, sy, duration=0.06)
     pyautogui.click(x=sx, y=sy, clicks=clicks, interval=0.08, button=btn)
-    return {"clicked_relative": [x, y], "clicked_screen": [sx, sy], "button": btn, "window": win.title}
+    return {"clicked_relative": [x, y], "clicked_screen": [sx, sy], "button": btn, "window": info["title"]}
+
+
+def gui_wire(x1: int, y1: int, x2: int, y2: int, window_filter: str = "") -> dict[str, Any]:
+    """Draw a wire interactively in Proteus GUI by clicking (x1, y1), moving to (x2, y2), and clicking."""
+    info = _select_window_info(window_filter)
+    _bring_hwnd_to_front(info["hwnd"])
+    l, t, r, b = win32gui.GetWindowRect(info["hwnd"])
+    width, height = r - l, b - t
+    for px, py in ((x1, y1), (x2, y2)):
+        if not (0 <= px < width and 0 <= py < height):
+            raise ValueError(f"Coordinates ({px}, {py}) outside window ({width}x{height}).")
+    sx1, sy1 = l + x1, t + y1
+    sx2, sy2 = l + x2, t + y2
+    pyautogui.moveTo(sx1, sy1, duration=0.08)
+    pyautogui.click(x=sx1, y=sy1, button="left")
+    time.sleep(0.08)
+    pyautogui.moveTo(sx2, sy2, duration=0.15)
+    pyautogui.click(x=sx2, y=sy2, button="left")
+    return {
+        "from_relative": [x1, y1],
+        "to_relative": [x2, y2],
+        "window": info["title"],
+    }
 
 
 def gui_keys(keys: str, window_filter: str = "") -> dict[str, Any]:
-    win = _find_proteus_window(window_filter)
-    _bring_to_front(win)
+    info = _select_window_info(window_filter)
+    _bring_hwnd_to_front(info["hwnd"])
     aliases = {"esc": "escape", "del": "delete", "ret": "enter", "return": "enter", "control": "ctrl"}
     parts = [aliases.get(p.strip().lower(), p.strip().lower()) for p in keys.split("+") if p.strip()]
     if not parts:
@@ -403,19 +458,19 @@ def gui_keys(keys: str, window_filter: str = "") -> dict[str, Any]:
         pyautogui.press(parts[0])
     else:
         pyautogui.hotkey(*parts)
-    return {"keys": parts, "window": win.title}
+    return {"keys": parts, "window": info["title"]}
 
 
 def gui_type(text: str, use_clipboard: bool = True, window_filter: str = "") -> dict[str, Any]:
-    win = _find_proteus_window(window_filter)
-    _bring_to_front(win)
+    info = _select_window_info(window_filter)
+    _bring_hwnd_to_front(info["hwnd"])
     if use_clipboard:
         pyperclip.copy(text)
         time.sleep(0.05)
         pyautogui.hotkey("ctrl", "v")
     else:
         pyautogui.write(text, interval=0.02)
-    return {"length": len(text), "window": win.title}
+    return {"length": len(text), "window": info["title"]}
 
 
 def backup_pdsprj(path: str) -> dict[str, Any]:

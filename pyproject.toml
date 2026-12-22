@@ -1,16 +1,16 @@
 [project]
-name = "proteus-mcp"
-version = "1.0.0"
-description = "Model Context Protocol (MCP) server for Labcenter Proteus 8.x: direct .pdsprj schematic generation from .LIB libraries, Arduino .hex compilation, offline PNG preview, and live simulation control."
+name = "mcp-proteus"
+version = "2.0.0"
+description = "MCP Proteus — Unified Proteus 8.x Professional MCP Server & CLI with Proteus 8.6 safety, VSM MDF extraction, AVR/Arduino compilation, and offline PNG preview."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = { file = "LICENSE" }
 dependencies = [
-  "mcp>=1.9.0",
-  "pillow>=10.0.0",
-  "pyautogui>=0.9.54",
-  "pygetwindow>=0.0.9",
-  "pyperclip>=1.8.2",
-  "pywin32>=306",
-  "mss>=9.0.1",
+    "mcp>=1.9.0",
+    "pillow>=10.0.0",
+    "pyautogui>=0.9.54",
+    "pygetwindow>=0.0.9",
+    "pyperclip>=1.8.2",
+    "pywin32>=306",
+    "mss>=9.0.1",
 ]

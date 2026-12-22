@@ -1,32 +1,36 @@
 <#
 .SYNOPSIS
-  One-click Windows installer for proteus-mcp.
-  Creates a local .venv, installs Python dependencies, verifies Proteus 8 & Arduino CLI detection,
-  and optionally registers the server in Antigravity (~/.gemini/config/mcp_config.json).
+  1-Click installer & Antigravity registrar for proteus-mcp-unified.
+  Reuses existing D:\SCC\proteus-gui-mcp\.venv if present (works offline!), or creates a local .venv with -CreateVenv.
 #>
 param(
-    [switch]$RegisterAntigravity
+    [switch]$RegisterAntigravity,
+    [switch]$CreateVenv
 )
 
 $ErrorActionPreference = "Stop"
-$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$VenvDir = Join-Path $Root ".venv"
-$VenvPy  = Join-Path $VenvDir "Scripts\python.exe"
+$Root    = Split-Path -Parent $MyInvocation.MyCommand.Path
+$LocalPy = Join-Path $Root ".venv\Scripts\python.exe"
+$SharedPy = "D:\SCC\proteus-gui-mcp\.venv\Scripts\python.exe"
 $Server  = Join-Path $Root "server.py"
 
-Write-Host "==> Setting up proteus-mcp in $Root" -ForegroundColor Cyan
+Write-Host "==> Setting up proteus-mcp-unified in $Root" -ForegroundColor Cyan
 
-if (-not (Test-Path $VenvPy)) {
-    Write-Host "==> Creating Python virtual environment..."
-    python -m venv $VenvDir
+if ($CreateVenv -or (-not (Test-Path $LocalPy) -and -not (Test-Path $SharedPy))) {
+    Write-Host "==> Creating local Python .venv..."
+    python -m venv (Join-Path $Root ".venv")
+    & $LocalPy -m pip install --upgrade pip -q
+    & $LocalPy -m pip install -r (Join-Path $Root "requirements.txt") -q
+    $VenvPy = $LocalPy
+} elseif (Test-Path $LocalPy) {
+    $VenvPy = $LocalPy
+} else {
+    Write-Host "==> Reusing verified Python environment: $SharedPy" -ForegroundColor Yellow
+    $VenvPy = $SharedPy
 }
 
-Write-Host "==> Installing dependencies..."
-& $VenvPy -m pip install --upgrade pip -q
-& $VenvPy -m pip install -r (Join-Path $Root "requirements.txt") -q
-
 Write-Host "==> Checking Proteus 8 & Arduino CLI discovery..."
-& $VenvPy -c "import sys; sys.path.insert(0, r'$Root'); import env; print('Proteus:', env.find_proteus_home()); print('Arduino CLI:', env.find_arduino_cli())"
+& $VenvPy (Join-Path $Root "cli.py") info
 
 if ($RegisterAntigravity) {
     $cfgPath = Join-Path $env:USERPROFILE ".gemini\config\mcp_config.json"
@@ -49,7 +53,7 @@ if ($RegisterAntigravity) {
 }
 
 Write-Host ""
-Write-Host "Done! MCP client JSON configuration:" -ForegroundColor Green
+Write-Host "Configuratie JSON pentru Antigravity / OpenCode / Cursor:" -ForegroundColor Green
 Write-Host @"
 {
   "mcpServers": {

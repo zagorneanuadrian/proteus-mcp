@@ -1,80 +1,62 @@
-# proteus-mcp — Proteus 8.x Professional MCP Server
+# MCP Proteus — Server MCP & CLI unificat pentru Proteus 8.x Professional
 
-A Model Context Protocol (**MCP**) server over `stdio` for **Labcenter Proteus 8.x Professional** on Windows.  
-Build complete, simulation-ready `.pdsprj` schematics **directly on disk from installed `.LIB` component libraries** — no fragile pixel clicking — compile Arduino `.ino` firmware to `.hex`, preview layouts offline in PNG, and launch/simulate live in Proteus.
-
----
-
-## Features
-
-- **Full Local `.LIB` Library Indexer** (`proteus_search_library`, `proteus_device_info`)
-  - Indexes all installed Proteus `DEVICE LIBRARY` (`.LIB`) files (e.g. `DEVICE.LIB`, `ACTIVE.LIB`, `DISPLAY.LIB`, `SYSDVC.LIB`, `ArduinoTEP.LIB`, `ANALOG.LIB`, `TTL.LIB`, `CMOS.LIB`, etc.).
-  - Inspect exact pin names, pin numbers, orientations, relative grid coordinates, default values, and configurable properties *before* placing a component.
-  - Built-in friendly aliases (`OSCILLOSCOPE` → `$IOSCILLOSCOPE`, `VIRTUAL TERMINAL` → `$IVIRTUAL TERMINAL`, `RESISTOR` → `RES`, `POTENTIOMETER` → `POT-HG`, `LCD 16X2` → `LM016L`, `PUSH BUTTON` → `BUTTON`).
-- **One-Shot Declarative Schematic Builder** (`proteus_build_schematic`, `proteus_create_project`)
-  - Creates a valid Proteus 8.6 `.pdsprj` completely from scratch using the bundled clean template (`templates/blank_default.pdsprj`).
-  - Auto-embeds any component from local `.LIB` files directly into `ROOT.DSN`.
-  - Orthogonal A\* maze router with component-body obstacle avoidance (never routes wires behind LCDs, Oscilloscopes, Virtual Terminals, or Arduino USB jacks!), explicit `via_x`/`via_y` bus corridors, junction taps, and `GND`/`POWER`/named terminals.
-  - Sets component values and properties directly (including Arduino `PROGRAM=...hex`, `BAUDRATE`, `POS`, `CLOCK`).
-- **Surgical Schematic Editing** (`proteus_place_component`, `proteus_move_component`, `proteus_delete_component`, `proteus_set_component`, `proteus_connect`, `proteus_tap`, `proteus_add_terminal`, `proteus_add_wire_label`, `proteus_delete_wire`, `proteus_add_generator`, `proteus_add_pwl`, `proteus_add_probe`, `proteus_set_rails`, `proteus_inspect_project`, `proteus_backup`).
-- **Instant Offline PNG Preview** (`proteus_render_preview`)
-  - Renders any `.pdsprj` schematic directly from `ROOT.DSN` to a grid-labeled PNG in <0.2s without opening Proteus.
-- **Arduino `.ino` → `.hex` Compiler** (`proteus_compile_arduino`)
-  - Auto-detects local `arduino-cli.exe` (bundled with Arduino IDE 2.x or in PATH) and local Arduino libraries to compile `.ino` sketches directly into Proteus-ready `.hex` files.
-- **Live Proteus 8 Control & Simulation** (`proteus_launch`, `proteus_sim_control`, `proteus_windows`, `proteus_screenshot`, `proteus_gui_click`, `proteus_gui_keys`, `proteus_gui_type`, `proteus_close`).
+Server **MCP (`stdio`) + CLI direct** pentru **Labcenter Proteus 8.x Professional** (optimizat și verificat pentru **Proteus 8.6 SP2**), care combină într-un singur pachet curat:
+- Construcție binară directă `.pdsprj` din bibliotecile `.LIB` locale (fără clicuri fragile pe pixeli).
+- Protecție nativă Proteus 8.6: ordonare `$MKRORIGIN`, completare proprietăți ascunse, extragere automată `.MDF` din `.LML`, tranzacții atomice cu rollback la erori.
+- Compilare firmware dublă: **Arduino `.ino -> .hex`** (`arduino-cli`) + **asamblor AVR `.asm -> .hex`** integrat (zero dependențe).
+- Previzualizare PNG instantanee offline (`< 0.2s`), fără a deschide Proteus.
+- Control live GUI & simulare izolat pe PID (`PrintWindow` + `PostMessage`).
+- Interfață CLI (`cli.py`) pentru rulare directă din **Gemini Chat** sau **PowerShell**.
 
 ---
 
-## Quick Install on Any Windows Laptop
+## Instalare rapidă (după Download ZIP sau `git clone`)
 
-### Prerequisites
-- Windows 10/11 with **Proteus 8.x Professional** installed
-- **Python 3.10+**
-- *(Optional, for Arduino firmware compilation)* **Arduino IDE 2.x** or `arduino-cli` with `arduino:avr` installed
+1. Dezarhivează folderul `MCP Proteus` oriunde pe PC (ex. `D:\SCC\MCP Proteus`).
+2. **Dublu-clic pe `Setup_Antigravity.cmd`** (sau rulează în PowerShell `.\install.ps1 -RegisterAntigravity`).
+   - Creează automat `.venv` (sau refolosește mediul local dacă există), instalează dependențele, verifică Proteus 8 & Arduino CLI și înregistrează serverul în **Antigravity** (`%USERPROFILE%\.gemini\config\mcp_config.json`).
+3. *(Opțional)* **Dublu-clic pe `Test_MCP.cmd`** pentru a rula toate cele 7 teste automate.
 
-### 1-Click Setup (PowerShell)
-```powershell
-git clone https://github.com/zagorneanuadrian/proteus-mcp.git
-cd proteus-mcp
-.\install.ps1 -RegisterAntigravity
-```
+---
 
-Without `-RegisterAntigravity`, `install.ps1` creates `.venv`, installs dependencies, checks your Proteus installation, and prints the exact JSON block to paste into **Antigravity**, **Claude Desktop**, **Cursor**, or **Codex**:
+## Configurare manuală JSON (Antigravity / OpenCode / Cursor / Claude Desktop)
 
 ```json
 {
   "mcpServers": {
     "proteus": {
-      "command": "C:\\path\\to\\proteus-mcp\\.venv\\Scripts\\python.exe",
-      "args": ["C:\\path\\to\\proteus-mcp\\server.py"]
+      "command": "C:\\cale\\catre\\MCP Proteus\\.venv\\Scripts\\python.exe",
+      "args": ["C:\\cale\\catre\\MCP Proteus\\server.py"]
     }
   }
 }
 ```
 
-### Environment Variables (Optional Overrides)
-Proteus and Arduino CLI are auto-detected via Windows Registry and common install locations. To override manually:
-- `PROTEUS_HOME` — directory containing `BIN\PDS.EXE` and `LIBRARY\`
-- `ARDUINO_CLI` — path to `arduino-cli.exe`
-- `ARDUINO_DIRECTORIES_DATA` — path to `Arduino15` folder containing `packages\` and `libraries\`
+---
+
+## Utilizare rapidă prin CLI (PowerShell / Gemini Chat)
+
+```powershell
+python cli.py info
+python cli.py search "LM35"
+python cli.py device "ARDUINO UNO"
+python cli.py build .\spec.json --preview --overwrite --strict
+python cli.py verify .\Proiect.pdsprj --strict
+python cli.py repair .\Vechi.pdsprj .\Reparat.pdsprj --overwrite
+python cli.py compile .\firmware.ino
+python cli.py assemble .\firmware.asm
+```
+
+## Tool-uri incluse (36)
+- **Descoperire**: `proteus_info`, `proteus_search_library`, `proteus_device_info`
+- **Construcție & Verificare**: `proteus_create_project`, `proteus_build_schematic`, `proteus_build_and_preview`, `proteus_inspect_project`, `proteus_verify_project`, `proteus_repair86`, `proteus_render_preview`
+- **Editare Componente**: `proteus_place_component`, `proteus_move_component`, `proteus_delete_component`, `proteus_set_component`
+- **Editare Fire & Semnale**: `proteus_connect`, `proteus_tap`, `proteus_add_terminal`, `proteus_add_wire_label`, `proteus_delete_wire`
+- **Simulare & Backup**: `proteus_add_generator`, `proteus_add_pwl`, `proteus_add_probe`, `proteus_set_rails`, `proteus_backup`
+- **Firmware**: `proteus_compile_arduino`, `proteus_assemble_avr`
+- **Proteus Live & GUI**: `proteus_launch`, `proteus_close`, `proteus_focus`, `proteus_windows`, `proteus_sim_control`, `proteus_screenshot`, `proteus_gui_click`, `proteus_gui_wire`, `proteus_gui_keys`, `proteus_gui_type`
 
 ---
 
-## Included Tools (30)
-
-| Category | Tools |
-| --- | --- |
-| **Discovery** | `proteus_info`, `proteus_search_library`, `proteus_device_info` |
-| **Build & Inspect** | `proteus_create_project`, `proteus_build_schematic`, `proteus_inspect_project`, `proteus_render_preview` |
-| **Edit Parts** | `proteus_place_component`, `proteus_move_component`, `proteus_delete_component`, `proteus_set_component` |
-| **Edit Wiring** | `proteus_connect`, `proteus_tap`, `proteus_add_terminal`, `proteus_add_wire_label`, `proteus_delete_wire` |
-| **Simulation Objects** | `proteus_add_generator`, `proteus_add_pwl`, `proteus_add_probe`, `proteus_set_rails`, `proteus_backup` |
-| **Firmware** | `proteus_compile_arduino` |
-| **Live Proteus App** | `proteus_launch`, `proteus_close`, `proteus_windows`, `proteus_sim_control`, `proteus_screenshot`, `proteus_gui_click`, `proteus_gui_keys`, `proteus_gui_type` |
-
----
-
-## License & Attribution
-
-Distributed under the **MIT License** (see [LICENSE](LICENSE)).  
-Core `ROOT.DSN` / `ROOT.CDB` binary reader/writer and maze router in `proteus_lib/` are derived from MIT-licensed work by Xedygen (`Xedygen/proteus-mcp`) — see [NOTICE.md](NOTICE.md).
+## Licență
+Distribuit sub **MIT License** (vezi `LICENSE` și `NOTICE.md`).
